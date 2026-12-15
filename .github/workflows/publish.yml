@@ -2,6 +2,8 @@ name: Publish to PyPI
 
 on:
   workflow_dispatch:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
   release:
     types: [published]
 
@@ -9,7 +11,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: pypi-${{ github.event.release.tag_name }}
+  group: pypi-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -18,18 +20,30 @@ jobs:
     if: github.repository == 'YuqiPlus/CN-Invoice'
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      publish_tag: ${{ steps.tag.outputs.publish }}
     steps:
       - uses: actions/checkout@v6
         with:
+          fetch-depth: 0
           persist-credentials: false
+      - name: Check explicit publication request on an annotated tag
+        id: tag
+        if: github.event_name == 'push'
+        run: |
+          git merge-base --is-ancestor HEAD origin/main
+          subject=$(git for-each-ref --format='%(subject)' "$GITHUB_REF")
+          if [[ "$(git cat-file -t "$GITHUB_REF")" == tag && "$subject" == "Publish cninvoice ${GITHUB_REF_NAME#v} to PyPI" ]]; then
+            echo 'publish=true' >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/setup-python@v6
         with:
           python-version: '3.11'
       - name: Install dependencies
-        run: python -m pip install -e ".[dev,benchmark]"
+        run: python -m pip install -e ".[dev,benchmark,ocr]"
       - name: Check release version
         env:
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_TAG: ${{ github.event_name != 'workflow_dispatch' && github.ref_name || '' }}
         run: |
           python - <<'PY'
           import os
@@ -44,7 +58,9 @@ jobs:
               raise SystemExit('Release tag must match the package version.')
           PY
       - name: Run tests
-        run: python -m pytest
+        run: |
+          python -m pytest
+          python -c 'from cninvoice import ReaderConfig; ReaderConfig(recognizer="vat").create_reader()'
       - name: Build and validate distributions
         run: python tools/prepare_release.py
       - name: Collect distributions
@@ -70,7 +86,7 @@ jobs:
   publish:
     name: Publish to PyPI
     needs: build
-    if: github.event_name == 'release' && github.repository == 'YuqiPlus/CN-Invoice'
+    if: github.repository == 'YuqiPlus/CN-Invoice' && (github.event_name == 'release' || needs.build.outputs.publish_tag == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment:
@@ -85,3 +101,19 @@ jobs:
           path: dist/
       - name: Upload to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
+
+  github-release:
+    name: Create GitHub Release for published tag
+    needs: publish
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Publish release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --title "cninvoice ${GITHUB_REF_NAME#v}" --notes-from-tag
