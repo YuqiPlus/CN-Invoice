@@ -38,7 +38,8 @@ def build_model(classes, pretrained=None):
 
 
 class FieldDataset(Dataset):
-    def __init__(self, root, manifest, split, real_vat_repeat=1,pseudo_repeat=1):
+    def __init__(self, root, manifest, split, real_vat_repeat=1,pseudo_repeat=1, *, vat_photos=False):
+        self.vat_photos = vat_photos
         self.rows=[r for r in manifest['records'] if r['split']==split]
         self.train=split=='train'
         self.items=[]
@@ -63,7 +64,10 @@ class FieldDataset(Dataset):
     def __getitem__(self,index):
         pixels,boxes,labels=self.items[index]
         pixels=pixels.copy();boxes=boxes.copy()
-        if self.train:
+        if self.train and self.vat_photos:
+            from vat_augmentation import augment_vat
+            pixels, boxes = augment_vat(pixels, boxes)
+        elif self.train:
             # Horizontal flips would alter document semantics and are not used.
             if random.random()<.6:
                 image=Image.fromarray(pixels)
@@ -117,6 +121,7 @@ def main():
     parser.add_argument('--lr-milestones',type=int,nargs=2,default=[8,11])
     parser.add_argument('--category-balance',choices=['none','sqrt'],default='none')
     parser.add_argument('--selection-metric',choices=['micro','macro-category'],default='micro')
+    parser.add_argument('--vat-photos', action='store_true', help='Train VAT with perspective, rotation, shadow and blur')
     args=parser.parse_args()
     if '.private' not in args.output.resolve().parts:parser.error('Private checkpoint output required')
     args.output.mkdir(parents=True,exist_ok=True)
@@ -124,9 +129,12 @@ def main():
     torch.backends.cuda.matmul.allow_tf32=True
     manifest=json.loads(args.dataset.read_text());device=torch.device(args.device)
     validate_specialist_manifest(manifest)
+    if args.vat_photos and manifest.get('document_profile') != 'vat_invoice':
+        parser.error('--vat-photos requires a VAT specialist dataset')
     if not 1<=args.real_vat_repeat<=100:parser.error('real-vat-repeat must be between 1 and 100')
     if not 1<=args.pseudo_repeat<=20:parser.error('pseudo-repeat must be between 1 and 20')
-    datasets={s:FieldDataset(args.dataset.parent,manifest,s,args.real_vat_repeat,args.pseudo_repeat) for s in ('train','val')}
+    datasets={s:FieldDataset(args.dataset.parent,manifest,s,args.real_vat_repeat,args.pseudo_repeat,
+                             vat_photos=args.vat_photos) for s in ('train','val')}
     sampler=None
     if args.category_balance=='sqrt':
         if args.real_vat_repeat!=1 or args.pseudo_repeat!=1:parser.error('Category balancing requires repeat factors of 1')
@@ -181,6 +189,9 @@ def main():
         'limitations':['Experimental field detector; see training_origins and training_field_counts for actual supervision. Repeated exposures are not new invoices.',
                        'Lite-generated labels are not human audited truth; same-teacher validation does not establish business accuracy.',
                        'Validation selects the checkpoint; independent reference tests are not consulted during training.']}
+    if args.vat_photos:
+        metadata['vat_photos'] = True
+        metadata['augmentation_sha256'] = hashlib.sha256(Path(__file__).with_name('vat_augmentation.py').read_bytes()).hexdigest()
     (args.output/'model.json').write_text(json.dumps(metadata,indent=2))
     print(json.dumps(metadata),flush=True)
 
