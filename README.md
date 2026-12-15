@@ -1,39 +1,37 @@
 # CN-Invoice
 
-中国发票与报销票据解析库：输入 PDF、OFD、XML 或图片，返回统一的 Python `Invoice` 对象。
+将中国发票和报销票据解析为 Python `Invoice` 对象。支持 PDF、OFD、XML 和图片。先读取结构化数据和文字层，扫描件和照片可在本地用 CPU 识别。
 
-优先解析文件中的结构化数据和文字，必要时接入本地视觉模型与 OCR。适合用于报销系统、发票归档和票据信息提取。
-
-- 支持增值税发票、数电发票以及铁路、航空等报销票据的数据结构。
-- 金额使用 `Decimal`，缺失字段返回 `None`，保留发票号码的前导零。
-- 提供字段来源、金额一致性检查和待复核标记。
-- 支持按票种配置本地专用模型，也可选用云端识别或 AI 复核。
+- 横版增值税发票可提取发票号码、不含税金额、税额和价税合计。
+- 金额使用 `Decimal`，缺失字段返回 `None`，发票号码保留前导零。
+- 可查阅字段来源、金额校验结果和复核提示。
+- 铁路、航空等票据有独立的字段结构。需要识图时，可以按票种配置专用模型，也可选择云端识别或 AI 复核。
 
 ## 安装
 
-Python 3.10+。
+需要 Python 3.10 或更高版本。根据输入文件选择一种安装方式。
 
-从 GitHub 安装：
-
-```bash
-python -m pip install "git+https://github.com/YuqiPlus/CN-Invoice.git"
-```
-
-PyPI 发行版的安装命令：
-
-```bash
-python -m pip install cninvoice
-```
-
-本地图片识别需要额外安装 `vision` 依赖：
-
-```bash
-python -m pip install "cninvoice[vision]"
-# 或从 GitHub 安装：
-python -m pip install "cninvoice[vision] @ git+https://github.com/YuqiPlus/CN-Invoice.git"
-```
+| 用途 | 安装命令 |
+| --- | --- |
+| 解析 PDF 文字层、OFD、XML | `python -m pip install cninvoice` |
+| 同时识别横版增值税发票照片、截图和扫描件 | `python -m pip install "cninvoice[ocr]"` |
+| 加载自备 ONNX 字段检测器和金额模型 | `python -m pip install "cninvoice[vision]"` |
 
 ## 快速开始
+
+安装 `cninvoice[ocr]` 后，创建一个读取器即可处理图片和带文字层的文件。图片识别使用 RapidOCR 随附的模型，无需 API 密钥或额外训练。建议复用同一个读取器。
+
+```python
+from cninvoice import ReaderConfig
+
+reader = ReaderConfig(recognizer="vat").create_reader()
+invoice = reader.read("invoice.jpg")
+print(invoice.invoice_number, invoice.amount, invoice.tax, invoice.total)
+if invoice.needs_review:
+    print(invoice.issues)
+```
+
+如果只处理有文字层或结构化数据的文件，使用基础安装和 `read_invoice()` 即可。
 
 ```python
 from cninvoice import read_invoice
@@ -86,11 +84,26 @@ with open("invoice.pdf", "rb") as file:
 
 ## 本地图片识别
 
-本地识别使用 ONNX 字段检测器与 OCR，支持 CPU 推理，不需要部署大语言模型。按票据类型选择一个专用检测器，增值税模型重点提取发票号码、不含税金额、税额和价税合计。
+### 横版增值税发票
 
-模型文件与 Python 包分开管理。**仓库目前提供推理及训练代码，尚无公开的预训练模型下载。** 使用图片识别前，需要准备兼容的模型包或自行训练并导出模型。
+在命令行中使用 `--vat` 启用本地识别。
 
-### 加载模型包
+```bash
+cninvoice invoice.jpg --vat
+cninvoice scanned.pdf --vat
+```
+
+读取器会先尝试解析 PDF、OFD、XML 的文字或结构化数据。图片模式在本地读取发票号码、合计金额、税额和价税合计。税额印为 `0.00` 时可返回零，星号、免税标志和无法确认的金额保留为 `None`。识别结果可通过 `invoice.sources` 核对原文及位置。请优先提供清晰的原件，每页仅放一张发票。
+
+优先传入原始 PDF。对于文字错序的横版发票，读取器会尝试按 PDF 字符位置恢复合计行。处理照片时，如果金额缺失或不一致，读取器会尝试校正表格倾斜、透视和阴影，补读字段的位置仍对应原图。
+
+图片中的价税合计会与可辨认的大写金额及本地解码的二维码交叉核对。数电票小写金额丢失小数点时，只有票号及带符号的完整数字都吻合、已有证据无冲突，才可采用二维码中的金额。无法确认时保留空值或提示复核。三项金额的加和仅用于校验，不能生成缺失金额。这些检查不能鉴别发票真伪。
+
+### 使用自备字段检测器
+
+也可以按票种配置 ONNX 检测器，再用 OCR 读取对应区域。**仓库提供检测器推理及训练代码，尚无公开的预训练字段检测器下载。** 以下两种加载方式都需要自行准备模型文件。
+
+#### 加载模型包
 
 将模型包解压，传入包含 `bundle.json` 的目录：
 
@@ -104,9 +117,9 @@ print(invoice.total)
 print(invoice.needs_review)
 ```
 
-`from_bundle()` 校验模型文件的大小与 SHA-256，使用包内的检测器及 OCR 文件。
+`from_bundle()` 校验模型文件的大小与 SHA-256，使用包内的检测器及 OCR 文件。如果包中还有金额识别模型，读取器会在需要时对金额栏进行第二次识别。
 
-### 直接指定模型目录
+#### 直接指定模型目录
 
 ```python
 from cninvoice import ReaderConfig
@@ -139,7 +152,7 @@ cninvoice invoice.png --vision-model ./models/vat --ocr-models ./models/ocr
 ```bash
 git clone https://github.com/YuqiPlus/CN-Invoice.git
 cd CN-Invoice
-python -m pip install -e ".[dev,benchmark]"
+python -m pip install -e ".[dev,benchmark,ocr]"
 python -m pytest
 ```
 
