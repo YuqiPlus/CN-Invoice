@@ -76,6 +76,8 @@ python -m twine upload --repository pypi --username __token__ \
 
 ## 模型文件
 
-Python 发行包只包含库代码与文档。独立模型包可以作为 GitHub Release 附件或托管于模型仓库；其格式与构建命令见 [模型配置](https://github.com/YuqiPlus/CN-Invoice/blob/main/docs/MODELS.md)。
+Python 发行包包含增值税字段定位器、金额识别器和运行参数。发布脚本核对两份发行包内这四个文件的路径与 SHA-256。更换权重时，核验 ONNX 内容并更新 `tools/prepare_release.py` 内的 `VAT_FILES`。不得加入样本、标注或训练检查点。
+
+通过带注释标签发布时，GitHub Release 还会附带单独的模型 ZIP 和校验文件。包含 OCR 权重的完整便携包可按[模型配置](https://github.com/YuqiPlus/CN-Invoice/blob/main/docs/MODELS.md)自行构建。
 
 参考：[PyPI 首次可信发布](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/)、[Python 官方 GitHub 发布指南](https://packaging.python.org/en/latest/guides/publishing-package-distribution-releases-using-github-actions-ci-cd-workflows/)。

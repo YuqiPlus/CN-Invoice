@@ -121,5 +121,10 @@ jobs:
         run: |
           git for-each-ref --format='%(contents:body)' "$GITHUB_REF" > "$RUNNER_TEMP/notes.md"
           test -s "$RUNNER_TEMP/notes.md"
+          weights=src/cninvoice/weights
+          archive="cninvoice-vat-${GITHUB_REF_NAME#v}.zip"
+          python3 -m zipfile -c "$archive" LICENSE "$weights/README.md" "$weights/amount" "$weights/vat_invoice"
+          sha256sum "$archive" > "$archive.sha256"
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            --verify-tag --title "cninvoice ${GITHUB_REF_NAME#v}" --notes-file "$RUNNER_TEMP/notes.md"
+            --verify-tag --title "cninvoice ${GITHUB_REF_NAME#v}" --notes-file "$RUNNER_TEMP/notes.md" \
+            "$archive" "$archive.sha256"
