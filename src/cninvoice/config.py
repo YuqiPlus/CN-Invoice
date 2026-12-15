@@ -10,7 +10,7 @@ from .review import Reviewer
 @dataclass(frozen=True)
 class ReaderConfig:
     """Local visual recognition is the configured default; AI review is opt-in."""
-    recognizer: Literal['vision','specialists','vat','ocr','native','qwen','http']='vision'
+    recognizer: Literal['vision','specialists','vat','vat-layout','ocr','native','qwen','http']='vision'
     model_dir: str|Path|None=None
     ocr_model_dir: str|Path|None=None
     model_name: str|None=None
@@ -52,6 +52,9 @@ class ReaderConfig:
                 raise ValueError('Local field detector and OCR model directories must be configured')
             backend=FieldVisionBackend(self.model_dir,self.ocr_model_dir)
         elif self.recognizer=='vat':
+            from .specialists import SpecialistVisionBackend
+            backend = SpecialistVisionBackend.vat(self.ocr_model_dir)
+        elif self.recognizer=='vat-layout':
             backend=VatOCRBackend(self.ocr_model_dir)
         elif self.recognizer=='ocr':
             if self.ocr_model_dir is None:raise ValueError('A local OCR model directory is required')

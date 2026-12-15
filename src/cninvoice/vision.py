@@ -212,13 +212,7 @@ class VatOCRBackend:
 
     def __init__(self, ocr_model_dir: str | Path | None = None):
         if ocr_model_dir is None:
-            from importlib.util import find_spec
-            spec = find_spec('rapidocr')
-            if not spec or not spec.origin:
-                raise RecognitionError('Install cninvoice[ocr] to read VAT invoice images')
-            ocr_model_dir = Path(spec.origin).parent / 'models'
-            if not all((ocr_model_dir / name).is_file() for name in RapidOCRBackend.MODEL_FILES):
-                raise RecognitionError('RapidOCR models are missing. Set ocr_model_dir to the local PP-OCRv6 files')
+            ocr_model_dir = RapidOCRBackend.packaged_models()
         self.ocr = RapidOCRBackend(ocr_model_dir)
 
     def recognize(self, images: Sequence[Image.Image]) -> dict:

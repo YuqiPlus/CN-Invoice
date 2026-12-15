@@ -14,12 +14,17 @@
 | 用途 | 安装命令 |
 | --- | --- |
 | 解析 PDF 文字层、OFD、XML | `python -m pip install cninvoice` |
-| 同时识别横版增值税发票照片、截图和扫描件 | `python -m pip install "cninvoice[ocr]"` |
+| 使用内置模型识别横版增值税发票照片、截图和扫描件 | `python -m pip install -U "cninvoice[ocr]"` |
 | 加载自备 ONNX 字段检测器和金额模型 | `python -m pip install "cninvoice[vision]"` |
 
 ## 快速开始
 
-安装 `cninvoice[ocr]` 后，创建一个读取器即可处理图片和带文字层的文件。图片识别使用 RapidOCR 随附的模型，无需 API 密钥或额外训练。建议复用同一个读取器。
+从 0.3.0 起，`cninvoice[ocr]` 自带**增值税发票字段定位模型和金额识别模型**。配合 RapidOCR 在本地运行，无需手动下载权重、配置模型目录或申请 API 密钥。批量识别时建议复用同一个读取器。
+
+```bash
+python -m pip install -U "cninvoice[ocr]"
+cninvoice invoice.jpg --vat
+```
 
 ```python
 from cninvoice import ReaderConfig
@@ -101,7 +106,9 @@ cninvoice scanned.pdf --vat
 
 ### 使用自备字段检测器
 
-也可以按票种配置 ONNX 检测器，再用 OCR 读取对应区域。**仓库提供检测器推理及训练代码，尚无公开的预训练字段检测器下载。** 以下两种加载方式都需要自行准备模型文件。
+默认的 `--vat` 和 `recognizer="vat"` 已启用两个内置模型。若要复用 0.2.0 的纯版面识别方式，使用 `--vat-layout` 或 `recognizer="vat-layout"`。可以在 [GitHub Releases](https://github.com/YuqiPlus/CN-Invoice/releases) 单独下载 ONNX 模型及参数，详见[模型说明](https://github.com/YuqiPlus/CN-Invoice/blob/main/src/cninvoice/weights/README.md)。
+
+以下两种方式供自行替换模型的开发者使用。
 
 #### 加载模型包
 
@@ -168,4 +175,4 @@ python -m pip install -e ".[train,vision,benchmark]"
 
 ## 许可证
 
-代码采用 [MIT License](https://github.com/YuqiPlus/CN-Invoice/blob/main/LICENSE)。使用第三方模型或数据时，请保留其各自的许可证与来源说明。
+代码和内置增值税模型采用 [MIT License](https://github.com/YuqiPlus/CN-Invoice/blob/main/LICENSE)。使用第三方模型或数据时，请保留其各自的许可证与来源说明。

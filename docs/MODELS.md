@@ -1,10 +1,12 @@
 # 本地模型配置
 
-本地推理使用 ONNX Runtime CPU 后端。横版增值税发票可直接按版式读取，也可以先用自备字段检测器定位，再用 OCR 读取文字。
+本地推理使用 ONNX Runtime CPU 后端。0.3.0 起，横版增值税发票默认使用内置 ONNX 字段定位器和金额识别器，搭配 RapidOCR 读取文字。
 
 ## 横版增值税发票
 
 安装 `python -m pip install "cninvoice[ocr]"` 后，用 `ReaderConfig(recognizer="vat").create_reader()` 或 `cninvoice invoice.jpg --vat` 读取单页票据。本版的 `ocr` 和 `vision` 依赖固定使用 RapidOCR 3.10.0。不同版本的文字分行结果可能影响低清票种判断。默认使用 RapidOCR 包内的三个模型文件。若该安装包没有随附模型，请用 `ocr_model_dir` 或 `--ocr-models` 指定下方的 OCR 目录。识别时不会联网下载权重。
+
+如需使用旧版的 OCR 和版面规则，可将识别模式设为 `vat-layout`，或在命令行指定 `--vat-layout`。
 
 图片读取依赖票面标题、列名、合计行和大小写标签。部分金额框或大写单位不清晰时，程序会对同一区域做两次局部识别，结果一致且符合版式约束才用于补读。若图片仅缺价税合计，程序可用红色通道减弱印章干扰，再读一次整页。只有发票号码、不含税金额、税额均与首遍一致，且高置信度的小写总额通过加和校验时，才采用补读值，并标记 `vat_stamp_recovery`。低清图可能缺失字段。请检查 `invoice.needs_review`、`invoice.issues` 及 `invoice.sources`。
 
@@ -37,7 +39,7 @@ models/ocr/
 └── PP-OCRv6_rec_small.onnx
 ```
 
-安装 `cninvoice[vision]` 后可以加载这些模型；模型文件需要单独准备。
+普通用户无需配置这些目录。[模型说明](../src/cninvoice/weights/README.md) 列出了单独下载和手动加载权重的方法。单独的模型 ZIP 不含 OCR，不能作为下方的便携模型包加载。
 
 ## 按票种加载
 

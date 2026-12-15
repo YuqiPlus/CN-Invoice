@@ -10,6 +10,7 @@ from .backends import OpenAICompatibleBackend, QwenBackend
 from .errors import InvoiceError
 from .reader import InvoiceReader
 from .ocr import RapidOCRBackend
+from .specialists import SpecialistVisionBackend
 from .vision import FieldVisionBackend, VatOCRBackend
 
 
@@ -18,7 +19,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("file")
     parser.add_argument("--ocr", choices=["auto", "always", "never"], default="auto")
     backend = parser.add_mutually_exclusive_group()
-    backend.add_argument("--vat", action="store_true", help="Use the local VAT layout reader with RapidOCR")
+    backend.add_argument("--vat", action="store_true", help="Use the bundled VAT detector and amount model with RapidOCR")
+    backend.add_argument("--vat-layout", action="store_true", help="Use RapidOCR and layout rules without the VAT models")
     backend.add_argument("--vision-model", help="Local dedicated detector directory (ONNX)")
     backend.add_argument("--specialist-models", help="Local specialist registry JSON; routes to one document-family model")
     backend.add_argument("--model-path", help="Optional local Qwen3-VL model directory")
@@ -35,9 +37,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.document_profile and not args.specialist_models:
             parser.error('--document-profile requires --specialist-models')
         if args.vat:
+            recognizer = SpecialistVisionBackend.vat(args.ocr_models)
+        elif args.vat_layout:
             recognizer = VatOCRBackend(args.ocr_models)
         elif args.specialist_models:
-            from .specialists import SpecialistVisionBackend
             if not args.ocr_models:parser.error('--ocr-models is required with --specialist-models')
             registry=Path(args.specialist_models)
             try:

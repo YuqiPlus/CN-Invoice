@@ -33,6 +33,15 @@ class SpecialistVisionBackend:
     """
     source = Source.OCR
 
+    @classmethod
+    def vat(cls, ocr_model_dir: str | Path | None = None) -> SpecialistVisionBackend:
+        """Use the bundled VAT detector and amount reader with local OCR."""
+        weights = Path(__file__).parent / 'weights'
+        if ocr_model_dir is None:
+            ocr_model_dir = RapidOCRBackend.packaged_models()
+        return cls({'vat_invoice': weights / 'vat_invoice'}, ocr_model_dir,
+                   amount_model_dir=weights / 'amount')
+
     def __init__(self, model_dirs: Mapping[str, str | Path], ocr_model_dir: str | Path, *,
                  threads: int = 4, document_profile: str | None = None,
                  amount_model_dir: str | Path | None = None):

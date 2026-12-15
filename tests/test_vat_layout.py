@@ -138,17 +138,51 @@ def mocked_ocr(monkeypatch, tmp_path):
 
 def test_packaged_ocr_and_cli(mocked_ocr, capsys):
     _, file = mocked_ocr
-    invoice = ReaderConfig(recognizer='vat').create_reader().read(file)
+    invoice = ReaderConfig(recognizer='vat-layout').create_reader().read(file)
     assert invoice.invoice_number == '01234567' and invoice.tax == Decimal('0')
     assert invoice.sources['tax'].text == '0.00' and invoice.needs_review
     assert not any(i.code.startswith('vision_') or i.code == 'vat_label_recovery' for i in invoice.issues)
-    assert main([str(file), '--vat']) == 0
+    assert main([str(file), '--vat-layout']) == 0
     assert json.loads(capsys.readouterr().out)['total'] == '100.00'
+
+
+def test_vat_defaults_to_both_bundled_models(mocked_ocr, monkeypatch, capsys):
+    from cninvoice import SpecialistVisionBackend
+    _, file = mocked_ocr
+    reader = ReaderConfig(recognizer='vat').create_reader()
+    assert isinstance(reader.backend, SpecialistVisionBackend)
+    assert reader.backend._amount_reader.session is None
+    assert not reader.backend._experts
+
+    def recognize(backend, images):
+        assert backend.model_dirs['vat_invoice'] == reader.backend.model_dirs['vat_invoice']
+        assert backend._amount_reader.path == reader.backend._amount_reader.path
+        return {'kind': 'vat_invoice', 'total': '99.99'}
+
+    monkeypatch.setattr(SpecialistVisionBackend, 'recognize', recognize)
+    assert main([str(file), '--vat']) == 0
+    assert json.loads(capsys.readouterr().out)['total'] == '99.99'
+
+
+def test_vat_models_run_on_cpu_with_custom_ocr_directory(tmp_path):
+    pytest.importorskip('onnxruntime')
+    pytest.importorskip('cv2')
+    for name in RapidOCRBackend.MODEL_FILES:
+        (tmp_path / name).touch()
+    backend = ReaderConfig(recognizer='vat', ocr_model_dir=tmp_path).create_reader().backend
+    assert backend.ocr.model_dir == tmp_path
+    backend.ocr.recognize = lambda images: {'_ocr_lines': [asdict(x) for x in table()]}
+    with Image.new('RGB', (600, 260), 'white') as image:
+        result = backend.recognize([image])
+        assert result['_specialist_route']['status'] == 'expert_used'
+        assert backend._experts['vat_invoice']._session is not None
+        reads = backend._amount_reader.read(image, [('total', (420, 200, 550, 220))])
+        assert [key for key, _ in reads] == ['total']
 
 
 def test_vat_reader_rejects_other_titles_and_multiple_invoices(mocked_ocr):
     lines, file = mocked_ocr
-    reader = ReaderConfig(recognizer='vat').create_reader()
+    reader = ReaderConfig(recognizer='vat-layout').create_reader()
     lines[0] = line('铁路电子客票', 10, 10)
     assert reader.read(file).total is None
     lines[0] = table()[0]
@@ -157,10 +191,11 @@ def test_vat_reader_rejects_other_titles_and_multiple_invoices(mocked_ocr):
     assert result.total is None and 'multiple_documents' in {i.code for i in result.issues}
 
 
-def test_missing_ocr_dependency_is_actionable(monkeypatch):
+@pytest.mark.parametrize('mode', ['vat', 'vat-layout'])
+def test_missing_ocr_dependency_is_actionable(monkeypatch, mode):
     monkeypatch.setattr('importlib.util.find_spec', lambda name: None)
     with pytest.raises(RecognitionError, match=r'cninvoice\[ocr\]'):
-        ReaderConfig(recognizer='vat').create_reader()
+        ReaderConfig(recognizer=mode).create_reader()
 
 
 def test_adjacent_detail_row_cannot_replace_missing_subtotals():
@@ -176,7 +211,7 @@ def test_adjacent_detail_row_cannot_replace_missing_subtotals():
 def test_partial_invoices_on_one_page_are_not_combined(mocked_ocr, extra):
     lines, file = mocked_ocr
     lines.append(line(extra, 100, 230))
-    result = ReaderConfig(recognizer='vat').create_reader().read(file)
+    result = ReaderConfig(recognizer='vat-layout').create_reader().read(file)
     assert result.invoice_number is result.total is None
     assert 'multiple_documents' in {i.code for i in result.issues}
 
@@ -192,7 +227,7 @@ def test_currency_mark_does_not_rescue_unreadable_total():
 ])
 def test_stamp_retry_requires_a_second_independent_read(mocked_ocr, monkeypatch, second_pass):
     lines, file = mocked_ocr
-    reader = ReaderConfig(recognizer='vat').create_reader()
+    reader = ReaderConfig(recognizer='vat-layout').create_reader()
     first = lines[:-1]
     second = table()
     if second_pass == 'other_invoice':
@@ -231,7 +266,7 @@ def test_stamp_retry_requires_a_second_independent_read(mocked_ocr, monkeypatch,
 def test_conflicting_totals_do_not_trigger_stamp_retry(mocked_ocr, monkeypatch):
     lines, file = mocked_ocr
     lines.append(line('壹佰零壹元整', 190, 200, 150))
-    reader = ReaderConfig(recognizer='vat').create_reader()
+    reader = ReaderConfig(recognizer='vat-layout').create_reader()
     def recognize(images):
         assert images[0].mode == 'RGB'
         return {'_ocr_lines': [asdict(x) for x in lines]}

@@ -182,6 +182,19 @@ class RapidOCRBackend:
     source = Source.OCR
     MODEL_FILES = ('PP-OCRv6_det_small.onnx', 'ch_ppocr_mobile_v2.0_cls_mobile.onnx', 'PP-OCRv6_rec_small.onnx')
 
+    @classmethod
+    def packaged_models(cls) -> Path:
+        """Locate RapidOCR's installed weights without downloading files."""
+        from importlib.util import find_spec
+
+        spec = find_spec('rapidocr')
+        if not spec or not spec.origin:
+            raise RecognitionError('Install cninvoice[ocr] to read VAT invoice images')
+        directory = Path(spec.origin).parent / 'models'
+        if not all((directory / name).is_file() for name in cls.MODEL_FILES):
+            raise RecognitionError('RapidOCR models are missing. Set ocr_model_dir to the local PP-OCRv6 files')
+        return directory
+
     def __init__(self, model_dir: str | Path, *, threads: int = 4):
         self.model_dir = Path(model_dir)
         if not all((self.model_dir / name).is_file() for name in self.MODEL_FILES):
