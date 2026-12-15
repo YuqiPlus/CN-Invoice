@@ -1,4 +1,4 @@
-"""One shared local OCR pass, followed by exactly one independent field model."""
+"""Route shared OCR evidence to a single independent field model."""
 from __future__ import annotations
 
 import json
@@ -8,10 +8,12 @@ from typing import Mapping, Sequence
 
 from PIL import Image
 
+from ._vat_route import note_layout, route_page
+from ._vat_verify import read_checked
 from .errors import RecognitionError
 from .models import Invoice, InvoiceKind, Source
 from .ocr import RapidOCRBackend
-from .profiles import DocumentProfile, SPECIALIST_FIELDS, route_profile
+from .profiles import DocumentProfile, SPECIALIST_FIELDS
 from .vision import FieldVisionBackend
 
 
@@ -32,7 +34,8 @@ class SpecialistVisionBackend:
     source = Source.OCR
 
     def __init__(self, model_dirs: Mapping[str, str | Path], ocr_model_dir: str | Path, *,
-                 threads: int = 4, document_profile: str | None = None):
+                 threads: int = 4, document_profile: str | None = None,
+                 amount_model_dir: str | Path | None = None):
         self.model_dirs = {}
         for name, path in model_dirs.items():
             profile = DocumentProfile(name)
@@ -51,17 +54,32 @@ class SpecialistVisionBackend:
         self.document_profile = DocumentProfile(document_profile) if document_profile else None
         if self.document_profile is not None and self.document_profile not in SPECIALIST_FIELDS:
             raise ValueError('Document profile must be one of the four target families')
+        self._amount_reader = None
+        if amount_model_dir is not None:
+            if DocumentProfile.VAT not in self.model_dirs:
+                raise ValueError('The amount model requires a vat_invoice specialist')
+            from ._amount_ocr import AmountReader
+            self._amount_reader = AmountReader(Path(amount_model_dir), threads=threads)
         self.ocr = RapidOCRBackend(ocr_model_dir, threads=threads)
         self.threads = threads
         self._experts = {}
         self._lock = threading.Lock()
 
     def recognize(self, images: Sequence[Image.Image]) -> dict:
+        result = read_checked(images, self._recognize_once,
+                              allow_unknown=DocumentProfile.VAT in self.model_dirs)
+        if self._amount_reader is not None and len(images) == 1:
+            self._amount_reader.refine(images[0], result)
+        return result
+
+    def _recognize_once(self, images: Sequence[Image.Image]) -> dict:
         if len(images) != 1:
             raise RecognitionError('Specialist recognition currently requires one document page')
         with self._lock:
             baseline = self.ocr.recognize(images)
-            decision = route_profile([line['text'] for line in baseline['_ocr_lines']])
+            decision, baseline = route_page(
+                images[0], baseline, self.ocr,
+                allow_paper=self.document_profile is None and DocumentProfile.VAT in self.model_dirs)
             profile = self.document_profile or decision.profile
             conflict = decision.reason == 'ambiguous_titles' or (
                 self.document_profile is not None and decision.profile != DocumentProfile.UNKNOWN
@@ -88,5 +106,6 @@ class SpecialistVisionBackend:
                 if result.get('kind') == InvoiceKind.UNKNOWN:
                     result['kind'] = PROFILE_KINDS[profile].value
                 route['status'] = 'expert_used'
+                note_layout(result, decision)
             result['_specialist_route'] = route
             return result

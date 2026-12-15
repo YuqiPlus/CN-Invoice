@@ -10,7 +10,7 @@ from .review import Reviewer
 @dataclass(frozen=True)
 class ReaderConfig:
     """Local visual recognition is the configured default; AI review is opt-in."""
-    recognizer: Literal['vision','specialists','ocr','native','qwen','http']='vision'
+    recognizer: Literal['vision','specialists','vat','ocr','native','qwen','http']='vision'
     model_dir: str|Path|None=None
     ocr_model_dir: str|Path|None=None
     model_name: str|None=None
@@ -21,33 +21,38 @@ class ReaderConfig:
     review_when: Literal['problems','always']='problems'
     specialist_model_dirs: dict[str,str|Path]=field(default_factory=dict)
     document_profile: str|None=None
+    amount_model_dir: str|Path|None=None
 
     def __post_init__(self):
+        if self.amount_model_dir is not None and self.recognizer != 'specialists':
+            raise ValueError('The optional amount model requires the specialists recognizer')
         if not isinstance(self.ai_review,bool):raise ValueError('ai_review must be a boolean')
 
     @classmethod
     def from_bundle(cls, directory: str | Path) -> ReaderConfig:
         """Verify an extracted local bundle and configure its local experts."""
-        from .bundles import bundle_paths
-        models, ocr = bundle_paths(directory)
+        from .bundles import bundle_components
+        models, ocr, amount = bundle_components(directory)
         return cls(recognizer='specialists', specialist_model_dirs=models,
-                   ocr_model_dir=ocr, ai_review=False)
+                   ocr_model_dir=ocr, amount_model_dir=amount, ai_review=False)
 
     def create_reader(self, *, reviewer: Reviewer|None=None):
         from .backends import OpenAICompatibleBackend, QwenBackend
         from .ocr import RapidOCRBackend
         from .reader import InvoiceReader
-        from .vision import FieldVisionBackend
+        from .vision import FieldVisionBackend, VatOCRBackend
         if self.recognizer=='specialists':
             from .specialists import SpecialistVisionBackend
             if self.ocr_model_dir is None:
                 raise ValueError('A local OCR model directory is required')
             backend=SpecialistVisionBackend(self.specialist_model_dirs,self.ocr_model_dir,
-                document_profile=self.document_profile)
+                document_profile=self.document_profile,amount_model_dir=self.amount_model_dir)
         elif self.recognizer=='vision':
             if self.model_dir is None or self.ocr_model_dir is None:
                 raise ValueError('Local field detector and OCR model directories must be configured')
             backend=FieldVisionBackend(self.model_dir,self.ocr_model_dir)
+        elif self.recognizer=='vat':
+            backend=VatOCRBackend(self.ocr_model_dir)
         elif self.recognizer=='ocr':
             if self.ocr_model_dir is None:raise ValueError('A local OCR model directory is required')
             backend=RapidOCRBackend(self.ocr_model_dir)

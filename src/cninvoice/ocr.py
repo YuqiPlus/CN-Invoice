@@ -192,6 +192,21 @@ class RapidOCRBackend:
         self._engine = None
         self._lock = threading.Lock()
 
+    def recognize_crops(self, images: Sequence[Image.Image]) -> list[tuple[str, float]]:
+        """Re-read individual lines with the recognizer from the initial page pass."""
+        with self._lock:
+            if self._engine is None:
+                return []
+            try:
+                import numpy as np
+
+                crops = [np.asarray(image.convert("RGB"))[:, :, ::-1].copy() for image in images]
+                output = self._engine.recognize_txt(crops)
+                return [(text, float(score)) for text, score in zip(output.txts, output.scores)]
+            except Exception:
+                # Optional second pass. Preserve the page result on a failed crop.
+                return []
+
     def recognize(self, images: Sequence[Image.Image]) -> dict:
         with self._lock:
             try:

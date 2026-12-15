@@ -44,6 +44,95 @@ _NUMBER = r'-?\d[\d,]*(?:[.·]\d{1,2})?'
 _MONEY = re.compile(rf'(?:CNY|RMB|[¥￥])?{_NUMBER}(?:[元圆](?:整|正)?)?', re.I)
 _WRITTEN = re.compile(r'负?[零壹贰叁肆伍陆柒捌玖拾佰仟万亿]+[元圆]'
                       r'(?:[零壹贰叁肆伍陆柒捌玖]角)?(?:零?[壹贰叁肆伍陆柒捌玖]分)?[整正]?')
+_CELL = re.compile(r'(?:[¥￥]|CNY|RMB)?[-−]?\d[\d,]*\.\d{2}', re.I)
+
+
+def _cx(line):
+    return (line.bbox[0] + line.bbox[2]) / 2
+
+
+def _amount_header(rows, tax):
+    """Recover a fragmented 金 额 only in the 金额 / 税率 / 税额 heading row."""
+    rate = [x for x in rows if x.compact == '税率' and x.bbox[2] < tax.bbox[0]
+            and abs(x.cy - tax.cy) <= max(x.height, tax.height)]
+    if len(rate) != 1:
+        return []
+    parts = [x for x in rows if (x.compact in ('金', '额') or re.fullmatch(r'金[\u4e00-\u9fff]额', x.compact))
+             and x.bbox[2] < rate[0].bbox[0]
+             and abs(x.cy - rate[0].cy) <= max(x.height, rate[0].height)]
+    parts.sort(key=_cx)
+    if not parts or not re.fullmatch(r'金(?:[\u4e00-\u9fff]?额)?', ''.join(x.compact for x in parts)):
+        return []
+    if rate[0].bbox[0] - parts[0].bbox[2] > 6 * rate[0].height:
+        return []
+    first, last = parts[0], parts[-1]
+    return [_JoinedLabel((first.bbox[0], first.bbox[1], last.bbox[2], last.bbox[3]), tax.page, '金额')]
+
+
+def _table_pair(rows, headers, same_row, literal):
+    """Read the two subtotal cells, never a pair from a detail line."""
+    if any(len(column) != 1 for column in headers.values()):
+        return {}
+    amount, tax = headers['amount'][0], headers['tax'][0]
+    gap = _cx(tax) - _cx(amount)
+    if gap <= max(amount.height, tax.height) or not same_row(amount, tax):
+        return {}
+    labels = [x for x in rows if x.compact.rstrip(':：') == '合计']
+    gross = [x for x in rows if '小写' in x.compact]
+    written = [x for x in rows if '价税合计' in x.compact]
+    if len(labels) > 1 or len(gross) > 1 or len(written) > 1:
+        return {}
+    # A photograph can lose half of the widely spaced 合 计. In this case
+    # require both currency marks and the adjacent 价税合计 row as evidence.
+    partial = not labels
+    if partial:
+        labels = [x for x in rows if x.compact in ('合', '计')]
+        if len(gross) != 1 or len(written) != 1:
+            return {}
+    if len(labels) != 1:
+        return {}
+    label = labels[0]
+    if label.bbox[2] >= amount.bbox[0] or label.cy <= max(amount.cy, tax.cy):
+        return {}
+    if any(same_row(label, x) and x.bbox[0] > label.bbox[2] and
+           ('%' in x.compact or x.compact in ('免税', '不征税') or re.fullmatch(r'[*★]+', x.compact))
+           for x in rows):
+        return {}
+    cells = {}
+    for field, heading in [('amount', amount), ('tax', tax)]:
+        choices = []
+        for line in rows:
+            if abs(_cx(line) - _cx(heading)) > .35 * gap or line.cy <= heading.cy:
+                continue
+            if not _CELL.fullmatch(line.compact):
+                continue
+            if partial and not line.compact.startswith(('¥', '￥')):
+                continue
+            # Check alignment against the nearby gross row too. A small
+            # perspective change can skew the distant header's slope.
+            if gross:
+                h = max(gross[0].height, line.height)
+                if not .55 * h < gross[0].cy - line.cy < 2.6 * h:
+                    continue
+            if not same_row(label, line):
+                # Perspective can move the row by up to a line height. Bare
+                # detail cells are unsafe in this wider band.
+                if not line.compact.startswith(('¥', '￥')) or not written:
+                    continue
+                if abs(line.cy - label.cy) > max(label.height, line.height):
+                    continue
+                if not .55 < (written[0].cy - label.cy) / max(label.height, written[0].height) < 2.6:
+                    continue
+            value = literal(line.compact, field)
+            if value is not None:
+                choices.append(AnchoredValue(value, line, 'vat_subtotal_columns'))
+        if len(choices) != 1:
+            return {}
+        cells[field] = choices[0]
+    left, right = cells['amount'].line, cells['tax'].line
+    if left.bbox[2] > right.bbox[0] or not same_row(left, right):
+        return {}
+    return cells
 
 
 def anchored_vat_fields(lines: Sequence[OCRLine], decode: Callable) -> tuple[dict[str, AnchoredValue], set[str]]:
@@ -68,6 +157,8 @@ def anchored_vat_fields(lines: Sequence[OCRLine], decode: Callable) -> tuple[dic
         rows = [line for line in lines if line.page == page]
         headers = {name: [line for line in rows if line.compact == text]
                    for name, text in [('amount', '金额'), ('tax', '税额')]}
+        if not headers['amount'] and len(headers['tax']) == 1:
+            headers['amount'] = _amount_header(rows, headers['tax'][0])
         slope = 0.
         if all(len(headers[k]) == 1 for k in headers):
             a, b = headers['amount'][0], headers['tax'][0]
@@ -89,7 +180,8 @@ def anchored_vat_fields(lines: Sequence[OCRLine], decode: Callable) -> tuple[dic
             if len(left) == len(right) == 1:
                 a, b = left[0], right[0]
                 gap = b.bbox[0] - a.bbox[2]
-                if 0 <= gap <= 12 * max(a.height, b.height) and same_row(a, b):
+                if (_cx(a) < _cx(b) and -.35 * min(a.height, b.height) <= gap <= 12 * max(a.height, b.height)
+                        and same_row(a, b)):
                     rows.append(_JoinedLabel((a.bbox[0], min(a.bbox[1], b.bbox[1]),
                                               b.bbox[2], max(a.bbox[3], b.bbox[3])), page))
 
@@ -187,6 +279,9 @@ def anchored_vat_fields(lines: Sequence[OCRLine], decode: Callable) -> tuple[dic
                 if bx > ax and ax - .5 * (bx - ax) <= cx < (ax + bx) / 2:
                     found['amount'].append(AnchoredValue(candidate.value, candidate.line,
                                                         'explicit_aggregate_amount_column'))
+
+        for field, cell in _table_pair(rows, headers, same_row, literal).items():
+            found[field].append(cell)
 
     selected = {}
     for field, candidates in found.items():

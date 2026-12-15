@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import statistics
 import threading
 from dataclasses import dataclass
 from decimal import Decimal
@@ -10,12 +11,17 @@ from typing import Sequence
 
 from PIL import Image
 
+from ._financial import financial_amount as _financial_amount
 from ._merge import issue, put
+from ._vat_verify import multiple_vat_documents, read_checked
 from .errors import RecognitionError
 from .models import AirJourney, Evidence, Invoice, InvoiceKind, RailJourney, Source, decimal_value
 from .ocr import OCRLine, RapidOCRBackend
 from .parsers import parse_date
+from .profiles import DocumentProfile
+from ._vat_route import note_layout, route_page
 from .vat_anchors import anchored_vat_fields
+from .vat_retry import ReadCrops, retry_vat_lines
 
 
 @dataclass(frozen=True)
@@ -24,34 +30,6 @@ class FieldDetection:
     bbox: tuple[float, float, float, float]
     score: float
     page: int = 1
-
-
-def _financial_amount(text):
-    """Decode a written financial amount, without combining invoice fields."""
-    digits=dict(zip('零壹贰叁肆伍陆柒捌玖',range(10)))
-    match=re.fullmatch(r'(负?)([零壹贰叁肆伍陆柒捌玖拾佰仟万亿]+)[元圆](?:([零壹贰叁肆伍陆柒捌玖])角)?(?:零?([壹贰叁肆伍陆柒捌玖])分)?[整正]?',text)
-    if not match:return None
-    total=section=0;number=None;last_small=10000;last_big=1000000000
-    for char in match.group(2):
-        if char in digits:
-            if number not in (None,0):return None
-            number=digits[char]
-        elif char in '拾佰仟':
-            unit={'拾':10,'佰':100,'仟':1000}[char]
-            if unit>=last_small or number==0:return None
-            if number is None and (char!='拾' or section or total):return None
-            section+=(1 if number is None else number)*unit;number=None
-            last_small=unit
-        else:
-            section+=number or 0;number=None
-            unit=10000 if char=='万' else 100000000
-            if section==0 or unit>=last_big:return None
-            total+=section*unit;section=0;last_small=10000;last_big=unit
-    value=Decimal(total+section+(number or 0))
-    value+=Decimal(digits.get(match.group(3),0))/10+Decimal(digits.get(match.group(4),0))/100
-    if match.group(1):value=-value
-    try:return str(decimal_value(value.quantize(Decimal('.01'))))
-    except ValueError:return None
 
 
 def _overlap(box, line):
@@ -72,6 +50,10 @@ def _values(field, line):
         for token in re.findall(r'负?[零壹贰叁肆伍陆柒捌玖拾佰仟万亿]+[元圆](?:[零壹贰叁肆伍陆柒捌玖]角)?(?:零?[壹贰叁肆伍陆柒捌玖]分)?[整正]?',text):
             value=_financial_amount(token)
             if value is not None:values.append(value)
+        # VAT forms print monetary cells with cents. An OCR integer can be
+        # exactly 100 times the printed amount, even when all three add up.
+        if field.startswith('vat.'):
+            return values
         # Whole-line integers occur on quota/toll receipts. Require a short
         # number or an explicit currency marker; never pick digits out of IDs.
         integer=re.fullmatch(r'-?(?:0|[1-9]\d{0,4})',text)
@@ -111,9 +93,162 @@ def _values(field, line):
     return []
 
 
+def _ocr_payload(invoice, proof):
+    payload=invoice.model_dump(mode='json',exclude={'sources','issues','status','needs_review','raw_text'})
+    payload['_ocr_evidence']={key:entry.model_dump(mode='json') for key,entry in proof.items()}
+    payload['_ocr_issues']=[entry.model_dump(mode='json') for entry in invoice.issues]
+    return payload
+
+
+def _check_vat_quality(invoice: Invoice, proof: dict[str, Evidence], lines: Sequence[OCRLine],
+                       recoveries: dict[str, str]) -> None:
+    # A single low score in an otherwise legible page need not mean degradation.
+    if len(lines) < 10 or statistics.median(x.score for x in lines) >= .90:
+        return
+    issue(invoice, 'vat_low_confidence', '票面文字识别置信度偏低，请核对金额和号码或提供清晰原件')
+    if (invoice.amount is not None and invoice.tax is not None
+            and invoice.amount + invoice.tax == invoice.total):
+        return
+    for field in ('amount', 'tax', 'total'):
+        evidence = proof.get(field)
+        if evidence is None or evidence.score is None or evidence.score >= .90:
+            continue
+        # A gross amount includes a wider label. Its line score can
+        # be depressed by the label even with an intact currency token.
+        if (field == 'total' and evidence.score >= .80
+                and re.search(r'[¥￥]-?\d[\d,]*\.\d{2}$', evidence.text or '')):
+            continue
+        setattr(invoice, field, None)
+        invoice.sources.pop(field, None)
+        proof.pop(field)
+        recoveries.pop(field, None)
+        invoice.issues = [i for i in invoice.issues
+                          if not (i.code == 'vat_label_recovery' and i.field == field)]
+        issue(invoice, 'vat_value_uncertain', '票面金额不清晰，无法交叉核对，已留空', field)
+
+
+def _apply_vat(invoice: Invoice, proof: dict[str, Evidence], lines: Sequence[OCRLine],
+               retry: tuple[Image.Image, ReadCrops] | None, *, detector: bool) -> dict[str, str]:
+    recoveries = {}
+    anchors, conflicts = anchored_vat_fields(lines, _values)
+    if retry is not None:
+        missing = {f for f in ('amount', 'tax', 'total') if getattr(invoice, f) is None}
+        missing.difference_update(anchors.keys() | conflicts)
+        missing.difference_update(i.field.removeprefix('vat.') for i in invoice.issues
+                                  if i.code == 'vision_field_ambiguous' and i.field)
+        if missing:
+            image, read_crops = retry
+            revised = retry_vat_lines(image, lines, missing, read_crops)
+            if revised != list(lines):
+                extra, uncertain = anchored_vat_fields(revised, _values)
+                conflicts.update(uncertain & missing)
+                anchors.update({f: value for f, value in extra.items() if f in missing})
+    for field in sorted(conflicts):
+        issue(invoice, 'vat_label_conflict', '同一票面标签对应多个不同值，请核对原图', field)
+    for field, anchor in anchors.items():
+        current = getattr(invoice, field)
+        if current is not None:
+            expected = anchor.value if field == 'invoice_number' else decimal_value(anchor.value)
+            if current != expected:
+                issue(invoice, 'vat_label_conflict', '定位区域读值与明确字段标签不一致，保留原值供核对', field)
+            continue
+        put(invoice, 'kind', InvoiceKind.VAT, Source.OCR)
+        put(invoice, field, anchor.value, Source.OCR, anchor.line.page)
+        proof[field] = Evidence(source=Source.OCR, page=anchor.line.page, text=anchor.line.text,
+                                bbox=anchor.line.bbox, score=anchor.line.score)
+        recoveries[field] = anchor.basis
+        if not detector:
+            continue
+        invoice.issues = [entry for entry in invoice.issues if not
+            (entry.field in (field, 'vat.' + field) and entry.code == 'vision_field_unreadable')]
+        issue(invoice, 'vat_label_recovery', '已按明确票面标签补读字段，请核对原文', field)
+
+    _check_vat_quality(invoice, proof, lines, recoveries)
+    return recoveries
+
+
+def _retry_stamped_total(payload: dict, image: Image.Image, ocr: RapidOCRBackend) -> None:
+    """A red stamp can obscure black digits. Read the same page once in red."""
+    if (payload.get('kind') != InvoiceKind.VAT or payload.get('total') is not None
+            or payload.get('document_count', 1) != 1 or 'R' not in image.getbands()
+            or any(payload.get(k) is None for k in ('invoice_number', 'amount', 'tax'))):
+        return
+    blocked = {'vat_label_conflict', 'vision_field_ambiguous', 'vat_low_confidence'}
+    if any(item['code'] in blocked for item in payload['_ocr_issues']):
+        return
+    try:
+        with image.getchannel('R') as red:
+            raw = ocr.recognize([red])['_ocr_lines']
+    except RecognitionError:
+        return
+    lines = [OCRLine(**entry) for entry in raw]
+    if multiple_vat_documents(lines):
+        return
+    anchors, conflicts = anchored_vat_fields(lines, _values)
+    total = anchors.get('total')
+    if (conflicts or not total or total.line.score < .90 or '小写' not in total.line.compact
+            or 'invoice_number' not in anchors or anchors['invoice_number'].value != payload['invoice_number']):
+        return
+    for field in ('amount', 'tax'):
+        if field not in anchors or decimal_value(anchors[field].value) != decimal_value(payload[field]):
+            return
+    # The sum checks the independently read total. It never supplies a value.
+    if decimal_value(payload['amount']) + decimal_value(payload['tax']) != decimal_value(total.value):
+        return
+    payload['total'] = total.value
+    payload['_ocr_evidence']['total'] = Evidence(
+        source=Source.OCR, page=total.line.page, text=total.line.text,
+        bbox=total.line.bbox, score=total.line.score).model_dump(mode='json')
+    payload['_ocr_issues'] = [item for item in payload['_ocr_issues'] if not
+                              (item['code'] == 'vision_field_unreadable' and item['field'] == 'vat.total')]
+    payload['_ocr_issues'].append(dict(code='vat_stamp_recovery', field='total',
+                                       message='从红色通道补读了小写价税合计，请对照原图复核'))
+
+
+class VatOCRBackend:
+    """Local single-invoice recognition using the VAT layout and packaged OCR."""
+
+    source = Source.OCR
+
+    def __init__(self, ocr_model_dir: str | Path | None = None):
+        if ocr_model_dir is None:
+            from importlib.util import find_spec
+            spec = find_spec('rapidocr')
+            if not spec or not spec.origin:
+                raise RecognitionError('Install cninvoice[ocr] to read VAT invoice images')
+            ocr_model_dir = Path(spec.origin).parent / 'models'
+            if not all((ocr_model_dir / name).is_file() for name in RapidOCRBackend.MODEL_FILES):
+                raise RecognitionError('RapidOCR models are missing. Set ocr_model_dir to the local PP-OCRv6 files')
+        self.ocr = RapidOCRBackend(ocr_model_dir)
+
+    def recognize(self, images: Sequence[Image.Image]) -> dict:
+        return read_checked(images, self._recognize_once, allow_unknown=True)
+
+    def _recognize_once(self, images: Sequence[Image.Image]) -> dict:
+        if len(images) != 1:
+            raise RecognitionError('VAT image recognition requires a single page')
+        decision, baseline = route_page(images[0], self.ocr.recognize(images), self.ocr)
+        raw = baseline['_ocr_lines']
+        lines = [OCRLine(**entry) for entry in raw]
+        invoice = Invoice()
+        proof = {}
+        if decision.profile != DocumentProfile.VAT:
+            issue(invoice, 'vat_unsupported_document', '未确认单张增值税发票的标题或表格，请核对原件')
+        elif multiple_vat_documents(lines):
+            return {'document_count': 2}
+        else:
+            put(invoice, 'kind', InvoiceKind.VAT, Source.OCR)
+            _apply_vat(invoice, proof, lines, (images[0], self.ocr.recognize_crops), detector=False)
+        result = dict(_ocr_payload(invoice, proof), _ocr_lines=raw)
+        note_layout(result, decision)
+        _retry_stamped_total(result, images[0], self.ocr)
+        return result
+
+
 def extract_detected_fields(detections: Sequence[FieldDetection], lines: Sequence[OCRLine], *,
                              score_threshold: float = .35, known_kind: str | None = None,
-                             trained_fields: Sequence[str] | None = None) -> dict:
+                             trained_fields: Sequence[str] | None = None,
+                             retry: tuple[Image.Image, ReadCrops] | None = None) -> dict:
     """Read only literal OCR values inside learned regions. No arithmetic completion."""
     invoice=Invoice();proof={}
     usable=[d for d in detections if d.score>=score_threshold]
@@ -159,29 +294,10 @@ def extract_detected_fields(detections: Sequence[FieldDetection], lines: Sequenc
         else:issue(invoice,'vision_no_fields','当前模型未定位到可用字段，未猜测票据内容')
     recoveries={}
     if invoice.kind==InvoiceKind.VAT or known_kind==InvoiceKind.VAT:
-        anchors,conflicts=anchored_vat_fields(lines,_values)
-        for field in sorted(conflicts):
-            issue(invoice,'vat_label_conflict','票面金额标签对应多个不同值，请核对原图',field)
-        for field,anchor in anchors.items():
-            current=getattr(invoice,field)
-            if current is not None:
-                expected=anchor.value if field=='invoice_number' else decimal_value(anchor.value)
-                if current!=expected:
-                    issue(invoice,'vat_label_conflict','定位区域读值与明确字段标签不一致，保留原值供核对',field)
-                continue
-            put(invoice,'kind',InvoiceKind.VAT,Source.OCR)
-            put(invoice,field,anchor.value,Source.OCR,anchor.line.page)
-            proof[field]=Evidence(source=Source.OCR,page=anchor.line.page,text=anchor.line.text,
-                bbox=anchor.line.bbox,score=anchor.line.score)
-            recoveries[field]=anchor.basis
-            invoice.issues=[entry for entry in invoice.issues if not
-                (entry.field==field and entry.code in {'vision_field_unreadable','vision_field_ambiguous'})]
-            issue(invoice,'vat_label_recovery','已按明确票面标签补读字段，请核对原文',field)
+        recoveries = _apply_vat(invoice, proof, lines, retry, detector=True)
     if len({d.page for d in usable})>1:
         issue(invoice,'vision_multiple_pages','视觉结果涉及多个页面，请人工核对票据范围')
-    payload=invoice.model_dump(mode='json',exclude={'sources','issues','status','needs_review','raw_text'})
-    payload['_ocr_evidence']={key:entry.model_dump(mode='json') for key,entry in proof.items()}
-    payload['_ocr_issues']=[entry.model_dump(mode='json') for entry in invoice.issues]
+    payload = _ocr_payload(invoice, proof)
     payload['_vision_detections']=[dict(field=d.field,bbox=d.bbox,score=d.score,page=d.page) for d in usable]
     payload['_vision_anchor_recoveries']=recoveries
     return payload
@@ -203,7 +319,10 @@ class FieldVisionBackend:
         self.ocr=ocr_backend if ocr_backend is not None else RapidOCRBackend(ocr_model_dir,threads=threads)
         self.threads=threads;self._session=None;self._lock=threading.Lock()
 
-    def recognize(self,images: Sequence[Image.Image]) -> dict:
+    def recognize(self, images: Sequence[Image.Image]) -> dict:
+        return read_checked(images, self._recognize_once)
+
+    def _recognize_once(self, images: Sequence[Image.Image]) -> dict:
         if len(images)!=1:raise RecognitionError('The pilot field detector currently requires one page')
         return self.recognize_with_ocr(images,self.ocr.recognize(images))
 
@@ -229,10 +348,16 @@ class FieldVisionBackend:
                         x1,y1,x2,y2=map(float,box)
                         detections.append(FieldDetection(self.metadata['fields'][int(label)-1],
                             (x1*image.width/320,y1*image.height/320,x2*image.width/320,y2*image.height/320),float(score),page))
-                result=extract_detected_fields(detections,lines,score_threshold=self.metadata.get('score_threshold',.35),known_kind=known_kind or baseline.get('kind'),trained_fields=self.metadata['fields'])
+                result=extract_detected_fields(detections,lines,score_threshold=self.metadata.get('score_threshold',.35),
+                    known_kind=known_kind or baseline.get('kind'),trained_fields=self.metadata['fields'],
+                    retry=(images[0], self.ocr.recognize_crops) if isinstance(self.ocr, RapidOCRBackend) else None)
+                if result.get('kind') == InvoiceKind.VAT and multiple_vat_documents(lines):
+                    result['document_count'] = 2
                 result['_ocr_issues'].extend(entry for entry in baseline.get('_ocr_issues',[])
                                              if entry.get('code')=='invalid_date')
                 result['_ocr_lines']=baseline['_ocr_lines']
+                if isinstance(self.ocr, RapidOCRBackend):
+                    _retry_stamped_total(result, images[0], self.ocr)
                 return result
             except RecognitionError:raise
             except Exception:

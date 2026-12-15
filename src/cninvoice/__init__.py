@@ -4,7 +4,7 @@ from .models import AirJourney, Evidence, FlightSegment, Invoice, InvoiceKind, I
 from .reader import InvoiceReader, read_invoice
 from .ocr import RapidOCRBackend
 from .cloud import HuaweiOCRBackend
-from .vision import FieldVisionBackend
+from .vision import FieldVisionBackend, VatOCRBackend
 from .config import ReaderConfig
 from .review import Reviewer, ConsistencyReviewer
 from .profiles import DocumentProfile
@@ -15,6 +15,6 @@ __all__ = [
     "Invoice", "InvoiceKind", "Party", "LineItem", "RailJourney", "AirJourney", "FlightSegment",
     "Evidence", "Issue", "Source", "InvoiceReader", "read_invoice", "Backend", "QwenBackend",
     "OpenAICompatibleBackend", "RapidOCRBackend", "HuaweiOCRBackend", "InvoiceError", "InvalidDocumentError", "RecognitionError",
-    "FieldVisionBackend", "ReaderConfig", "Reviewer", "ConsistencyReviewer",
+    "FieldVisionBackend", "VatOCRBackend", "ReaderConfig", "Reviewer", "ConsistencyReviewer",
     "DocumentProfile", "SpecialistVisionBackend",
 ]

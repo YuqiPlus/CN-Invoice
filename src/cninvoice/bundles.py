@@ -10,7 +10,29 @@ from .ocr import RapidOCRBackend
 from .profiles import DocumentProfile, SPECIALIST_FIELDS
 
 
+def amount_runtime_metadata(path: Path) -> dict[str, str | int]:
+    """Validate the amount reader contract and keep training details out of archives."""
+    required = {'format': 'cninvoice-amount-ctc-v1', 'alphabet': '0123456789.-,¥',
+                'height': 32, 'width': 224}
+    if not path.is_file() or path.stat().st_size > 128 * 1024:
+        raise ValueError('Invalid amount model metadata')
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except (ValueError, RecursionError):
+        raise ValueError('Invalid amount model metadata') from None
+    if not isinstance(data, dict) or any(
+            type(data.get(k)) is not type(v) or data[k] != v for k, v in required.items()):
+        raise ValueError('Unsupported amount model metadata')
+    return required
+
+
 def bundle_paths(directory: str | Path) -> tuple[dict[str, Path], Path]:
+    """Preserve the original two-value API while verifying every component."""
+    models, ocr, _ = bundle_components(directory)
+    return models, ocr
+
+
+def bundle_components(directory: str | Path) -> tuple[dict[str, Path], Path, Path | None]:
     root = Path(directory).expanduser().resolve()
     manifest = root / 'bundle.json'
     if not manifest.is_file() or not manifest.resolve().is_relative_to(root) or manifest.stat().st_size > 128 * 1024:
@@ -71,4 +93,12 @@ def bundle_paths(directory: str | Path) -> tuple[dict[str, Path], Path]:
     ocr = local_path(data.get('ocr_models'))
     if not {(ocr / name).resolve() for name in RapidOCRBackend.MODEL_FILES} <= verified:
         raise ValueError('OCR model files must have verified checksums')
-    return directories, ocr
+    amount = None
+    if 'amount_model' in data:
+        if DocumentProfile.VAT.value not in directories:
+            raise ValueError('The amount model requires a vat_invoice specialist')
+        amount = local_path(data['amount_model'])
+        if not {(amount / name).resolve() for name in ('amount.json', 'amount.onnx')} <= verified:
+            raise ValueError('Amount model files must have verified checksums')
+        amount_runtime_metadata(amount / 'amount.json')
+    return directories, ocr, amount
