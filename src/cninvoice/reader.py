@@ -10,7 +10,7 @@ from ._merge import apply_payload, issue, merge, validate_totals
 from .backends import Backend
 from .errors import InvalidDocumentError, RecognitionError
 from .models import Evidence, Invoice, InvoiceKind, Issue, Source
-from .parsers import parse_text
+from .parsers import has_exempt_tax_marker, parse_text
 from .review import Reviewer
 
 
@@ -46,8 +46,13 @@ class InvoiceReader:
         native_complete = result.kind != InvoiceKind.UNKNOWN and result.total is not None and (
             result.invoice_number is not None or result.rail is not None or result.air is not None
         )
+        marked_tax = False
         if result.kind == InvoiceKind.VAT:
-            native_complete = native_complete and result.amount is not None and result.tax is not None
+            marked_tax = (result.tax is None and result.amount is not None and result.total == result.amount
+                          and len(document.pages) == 1 and has_exempt_tax_marker(document.pages[0].text))
+            if marked_tax:
+                issue(result, "vat_tax_marker", "合计税额栏有星号或免税标记，保留为空，请核对原件", "tax")
+            native_complete = native_complete and result.amount is not None and (result.tax is not None or marked_tax)
         needs_model = document.kind != "xml" and self.ocr != "never" and (self.ocr == "always" or not native_complete)
         # Ambiguous documents are not combined into a fabricated invoice by the model.
         ambiguous = any(w.code in {"multiple_documents", "multiple_contexts", "conflicting_field"} for w in result.issues)
@@ -62,10 +67,18 @@ class InvoiceReader:
                     if not isinstance(payload, dict):
                         raise RecognitionError("Backend must return a JSON object")
                     count = payload.get("document_count", 1)
+                    conflict = next((key for key in ("invoice_number", "invoice_code")
+                                     if getattr(result, key) and payload.get(key)
+                                     and str(payload[key]).strip() != getattr(result, key)), None)
                     if count != 1:
                         issue(result, "multiple_documents", "模型未能确认文件只包含一张票据，请拆分或人工复核")
+                    elif conflict:
+                        issue(result, "conflicting_field", "识图与原件的发票标识不符，未合并识图字段", conflict)
                     else:
                         source = Source.OCR if getattr(self.backend, "source", None) == Source.OCR else Source.MODEL
+                        if marked_tax and payload.get("tax") is not None:
+                            issue(result, "conflicting_field", "识别税额与原件非数字税额栏冲突，保留为空", "tax")
+                            payload = {**payload, "tax": None}
                         apply_payload(result, payload, source)
                         if source == Source.OCR:
                             for field, data in payload.get("_ocr_evidence", {}).items():

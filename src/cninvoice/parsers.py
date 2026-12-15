@@ -47,6 +47,8 @@ XML_FIELDS = {
 }
 ALIASES = {alias: field for field, aliases in XML_FIELDS.items() for alias in aliases}
 MONEY = r"-?\d[\d,]*(?:\.\d{1,2})?(?![\d.,A-Za-z])"
+FINANCIAL_WORDS = r"[零壹贰叁肆伍陆柒捌玖拾佰仟万亿圆元角分整正负]+"
+_EXEMPT_VAT_ROW = re.compile(rf"合计¥({MONEY})(?:\*+|免税|不征税)")
 
 
 def local_name(tag: str) -> str:
@@ -210,13 +212,75 @@ def _label(text: str, labels: str, pattern: str, *, flags: int = 0) -> list[str]
     return re.findall(r"(?:" + labels + r")[ \t]*[:：]?[ \t]*(?:\n[ \t]*)?(" + pattern + ")", text, flags)
 
 
+def has_exempt_tax_marker(text: str) -> bool:
+    """Require a single printed summary row with an explicit nonnumeric tax column."""
+    normalized = unicodedata.normalize("NFKC", text).replace("−", "-")
+    rows = [re.sub(r"[ \t]+", "", line) for line in normalized.splitlines()]
+    summaries = [row for row in rows if row.startswith("合计")]
+    return len(summaries) == 1 and _EXEMPT_VAT_ROW.fullmatch(summaries[0]) is not None
+
+
+def _native_vat_rows(lines: list[str], rows: list[str]) -> None:
+    """Restore label order only for unambiguous rows in the native VAT text layer."""
+    tax_label = "统一社会信用代码/纳税人识别号:"
+    for index, row in enumerate(rows):
+        # Some PDFs serialize both labels first, followed by both printed amounts.
+        match = re.fullmatch(rf"价税合计\(大写\)\(小写\)({FINANCIAL_WORDS})¥({MONEY})", row)
+        if match:
+            rows[index] = f"价税合计(大写){match[1]}(小写)¥{match[2]}"
+            continue
+        match = re.fullmatch(rf"合计({MONEY})¥({MONEY})¥", row)
+        if match:
+            rows[index] = f"合计¥{match[1]}¥{match[2]}"
+            continue
+        # The explicit exemption marker occupies the tax column, not a zero.
+        match = _EXEMPT_VAT_ROW.fullmatch(row)
+        if match:
+            rows[index] = f"合计金额¥{match[1]}"
+            continue
+        # The vertical 购买方/销售方 headings share a physical row with the names.
+        # Preserve the column gap until after separating the two name values.
+        if row.startswith(("购名称:", "买名称:")):
+            heading = "销" if row.startswith("购") else "售"
+            if row.endswith(heading + "名称:"):
+                match = re.fullmatch(
+                    rf"[购买]\s*名称:\s*([^\s:]+)\s{{3,}}([^\s:]+){heading}名称:", lines[index].strip()
+                )
+            elif re.search(rf"(?<!\s)\s{{2,}}{heading}\s*名称:", lines[index]):
+                match = re.fullmatch(rf"[购买]名称:([^:]+){heading}名称:([^:]+)", row)
+            else:
+                continue
+            if match:
+                rows[index] = f"名称:{match[1]}名称:{match[2]}"
+        # With shifted labels the two tax IDs can occupy the preceding row.
+        if index and row == ("息" + tax_label) * 2:
+            match = re.fullmatch(r"信\s*([0-9A-Z]{15,20})\s{3,}([0-9A-Z]{15,20})信", lines[index - 1].strip())
+            if match:
+                rows[index] = f"{tax_label}{match[1]}{tax_label}{match[2]}"
+
+
 def parse_text(text: str, source: Source, page: int = 1) -> Invoice:
     result = Invoice()
     text = unicodedata.normalize("NFKC", text).replace("−", "-")
-    rows = [re.sub(r"[ \t]+", "", line) for line in text.splitlines()]
-    compact = "\n".join(rows)
+    lines = text.splitlines()
+    rows = [re.sub(r"[ \t]+", "", line) for line in lines]
     title = next((row for row in rows[:20] if any(word in row for word in ["发票", "行程单", "火车票", "铁路客票"])), "")
+    if source in {Source.PDF_TEXT, Source.OFD_TEXT} and title.startswith(("发票代码", "发票号码")):
+        # A code or number above the printed heading is common on older VAT forms.
+        title = next((row for row in rows[:8] if re.match(
+            r"^.{0,12}?(?:增值税(?:电子)?|电子)(?:普通|专用)发票", row
+        )), title)
     kind = classify(title)
+    if (source in {Source.PDF_TEXT, Source.OFD_TEXT} and kind == InvoiceKind.UNKNOWN
+            and re.search(r"电子(?:普通|专用)发票", title)
+            and "纳税人识别号" in text and "价税合计" in text):
+        kind = InvoiceKind.VAT
+    if kind == InvoiceKind.VAT and source in {Source.PDF_TEXT, Source.OFD_TEXT}:
+        prefix = re.split(r"发票号码|发票代码|开票日期|校验码", title, maxsplit=1)[0]
+        if "发票" in prefix:
+            title = prefix
+        _native_vat_rows(lines, rows)
+    compact = "\n".join(rows)
     put(result, "kind", kind, source, page)
     if title:
         # Avoid including adjacent ticket fields in the type label.
@@ -236,7 +300,7 @@ def parse_text(text: str, source: Source, page: int = 1) -> Invoice:
         ("total", total_labels, r"[¥￥]?(" + MONEY + r")"),
         ("amount", "合计金额|不含税金额", r"[¥￥]?(" + MONEY + r")"),
         ("tax", "合计税额", r"[¥￥]?(" + MONEY + r")"),
-        ("total_in_words", "大写[)）]?", r"[零壹贰叁肆伍陆柒捌玖拾佰仟万亿圆元角分整正负]+"),
+        ("total_in_words", "大写[)）]?", FINANCIAL_WORDS),
     ]:
         for value in _label(compact, labels, pattern):
             if isinstance(value, tuple):

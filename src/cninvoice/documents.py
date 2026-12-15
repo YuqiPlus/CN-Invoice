@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import math
 import posixpath
 import threading
 import warnings
@@ -105,11 +106,37 @@ def _pdf(data: bytes, max_pages: int) -> Document:
             if name.lower().endswith(".xml"):
                 for attachment in attachments:
                     result.structured.append(parse_xml(attachment, Source.PDF_XML))
+        _recover_pdf_layout(result)
         return result
     except InvalidDocumentError:
         raise
     except Exception:
         raise InvalidDocumentError("Cannot parse PDF") from None
+
+
+def _recover_pdf_layout(document: Document) -> None:
+    from ._pdf_vat import needs_layout, recover_layout
+
+    pending = [page for page in document.pages if needs_layout(page.text)]
+    if not pending:
+        return
+    with PDFIUM_LOCK:
+        try:
+            import pypdfium2 as pdfium
+
+            with pdfium.PdfDocument(document.data) as pdf:
+                if len(pdf) != len(document.pages):
+                    return
+                for item in pending:
+                    page = pdf[item.number - 1]
+                    try:
+                        item.text = recover_layout(page, item.text)
+                    finally:
+                        page.close()
+        except Exception:
+            # The primary reader already validated the document. Keep its text
+            # if the secondary engine cannot provide a better layout.
+            return
 
 
 def _archive_path(base: str, reference: str) -> str:
@@ -233,7 +260,14 @@ def render(document: Document, max_pages: int) -> list[Image.Image]:
                         page = pdf[index]
                         try:
                             width, height = page.get_size()
-                            scale = min(2.0, (MAX_PIXELS / max(1, width * height)) ** .5 * .99)
+                            if not (0 < width < math.inf and 0 < height < math.inf):
+                                raise InvalidDocumentError("Invalid PDF page dimensions")
+                            # Small landscape invoices lose thin punctuation at 2x.
+                            # Check rounded dimensions before asking PDFium to allocate.
+                            desired = min(4.0, max(2.0, 1800 / width)) if width > height else 2.0
+                            scale = min(desired, (MAX_PIXELS / max(1, width * height)) ** .5 * .99)
+                            if scale <= 0 or math.ceil(width * scale) * math.ceil(height * scale) > MAX_PIXELS:
+                                raise InvalidDocumentError("PDF page exceeds the rendering limit")
                             bitmap = page.render(scale=scale)
                             try:
                                 images.append(bitmap.to_pil().convert("RGB"))
