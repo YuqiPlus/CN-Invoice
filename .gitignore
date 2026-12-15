@@ -55,3 +55,7 @@ config/annotation_models/
 *.bmp
 *.jsonl
 *.parquet
+
+# Reviewed inference weights shipped in the Python package
+!/src/cninvoice/weights/amount/amount.onnx
+!/src/cninvoice/weights/vat_invoice/detector.onnx

@@ -1,0 +1,6 @@
+{
+  "format": "cninvoice-amount-ctc-v1",
+  "alphabet": "0123456789.-,\u00a5",
+  "height": 32,
+  "width": 224
+}

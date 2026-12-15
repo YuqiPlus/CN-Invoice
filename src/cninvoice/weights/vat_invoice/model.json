@@ -1,0 +1,14 @@
+{
+  "architecture": "vat_center_stride4",
+  "document_profile": "vat_invoice",
+  "fields": [
+    "vat.amount",
+    "vat.tax",
+    "vat.total",
+    "vat.invoice_number"
+  ],
+  "input_size": 320,
+  "score_threshold": 0.35,
+  "parameters": 992756,
+  "onnx_bytes": 3991475
+}
